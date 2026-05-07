@@ -1,0 +1,18 @@
+{
+  "name": "tech-inquiry-routine",
+  "version": "1.0.0",
+  "description": "Routes incoming tech-support emails: auto-replies with FAQ answers or escalates to Slack.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.54.0",
+    "@slack/web-api": "^7.9.0",
+    "googleapis": "^148.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
