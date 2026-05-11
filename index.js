@@ -31,7 +31,7 @@ import { WebClient as Slack } from '@slack/web-api';
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL ?? 'claude-opus-4-7';
 const TECH_INQUIRIES_CHANNEL = '#tech-inquiries-test';
 const ERRORS_CHANNEL = '#errors-test';
-const LABEL_HANDLED = 'tech-inquiry-handled';
+const LABEL_HANDLED = 'Tech-inquiry-handled';
 const LABEL_NEEDS_HUMAN = 'needs-human';
 
 const AUTOMATED_PATTERNS = [
@@ -369,6 +369,34 @@ async function main() {
     return;
   }
 
+  // ── Gmail client (needed for idempotency check across all paths) ────────
+  let gmail;
+  try {
+    gmail = makeGmailClient();
+  } catch (e) {
+    await postSlackError(slack, `Gmail init error: ${e.message}`);
+    process.exit(1);
+  }
+
+  // ── Idempotency guard ────────────────────────────────────────────────────
+  try {
+    const currentLabelIds = await getMessageLabelIds(gmail, email.messageId);
+    const { data: labelList } = await gmail.users.labels.list({ userId: 'me' });
+    const handledId = labelList.labels?.find((l) => l.name === LABEL_HANDLED)?.id;
+    const needsHumanId = labelList.labels?.find((l) => l.name === LABEL_NEEDS_HUMAN)?.id;
+
+    if (
+      (handledId && currentLabelIds.includes(handledId)) ||
+      (needsHumanId && currentLabelIds.includes(needsHumanId))
+    ) {
+      jsonLine({ messageId: email.messageId, decision: 'skip', reason: 'already_labeled' });
+      return;
+    }
+  } catch (e) {
+    // Non-fatal: log warning but continue rather than silently block everything
+    process.stderr.write(`Warning: could not check existing labels — ${e.message}\n`);
+  }
+
   // Guard: skip automated senders (bounces, OOO, no-reply)
   const fromAddr = extractEmail(email.from);
   const isAutomated =
@@ -382,6 +410,11 @@ async function main() {
       faq: null,
       reasoning: 'looks automated, not a real inquiry',
     }).catch(() => {});
+    try {
+      await addLabels(gmail, email.messageId, [LABEL_NEEDS_HUMAN, LABEL_HANDLED]);
+    } catch (e) {
+      process.stderr.write(`Warning: could not label automated email — ${e.message}\n`);
+    }
     jsonLine({
       messageId: email.messageId,
       decision: 'escalate',
@@ -413,33 +446,6 @@ async function main() {
   }
 
   const { faq, confidence, reasoning } = matchResult;
-
-  // ── Gmail client + idempotency guard ────────────────────────────────────
-  let gmail;
-  try {
-    gmail = makeGmailClient();
-  } catch (e) {
-    await postSlackError(slack, `Gmail init error: ${e.message}`);
-    process.exit(1);
-  }
-
-  try {
-    const currentLabelIds = await getMessageLabelIds(gmail, email.messageId);
-    const { data: labelList } = await gmail.users.labels.list({ userId: 'me' });
-    const handledId = labelList.labels?.find((l) => l.name === LABEL_HANDLED)?.id;
-    const needsHumanId = labelList.labels?.find((l) => l.name === LABEL_NEEDS_HUMAN)?.id;
-
-    if (
-      (handledId && currentLabelIds.includes(handledId)) ||
-      (needsHumanId && currentLabelIds.includes(needsHumanId))
-    ) {
-      jsonLine({ messageId: email.messageId, decision: 'skip', reason: 'already_labeled' });
-      return;
-    }
-  } catch (e) {
-    // Non-fatal: log warning but continue rather than silently block everything
-    process.stderr.write(`Warning: could not check existing labels — ${e.message}\n`);
-  }
 
   // ── Step 4: act ──────────────────────────────────────────────────────────
   if (confidence === 'high') {
