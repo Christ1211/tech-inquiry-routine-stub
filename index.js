@@ -34,15 +34,37 @@ const ERRORS_CHANNEL = '#errors-test';
 const LABEL_HANDLED = 'tech-inquiry-handled';
 const LABEL_NEEDS_HUMAN = 'needs-human';
 
-const AUTOMATED_PATTERNS = [
+const AUTOMATED_SENDER_PATTERNS = [
   /no[-.]?reply/i,
   /noreply/i,
+  /donotreply/i,
   /mailer-daemon/i,
   /postmaster/i,
   /auto[-.]?reply/i,
   /bounced?[-.]?mail/i,
   /delivery[-.]?(status|failure|notification)/i,
   /out[-.]?of[-.]?office/i,
+];
+
+const NON_INQUIRY_SUBJECT_PATTERNS = [
+  // receipts / transactions
+  [/\b(receipt|invoice|order\s+confirm|payment\s+confirm|purchase\s+confirm)\b/i,
+    'Email is a receipt or transaction confirmation.'],
+  // shipping
+  [/\b(shipment|shipped|tracking\s+number|out\s+for\s+delivery)\b/i,
+    'Email is a shipping or delivery notification.'],
+  // newsletters / marketing
+  [/\b(newsletter|unsubscribe|promotion|sale|deal|discount|special\s+offer)\b/i,
+    'Email appears to be marketing or newsletter content.'],
+  // OOO / vacation
+  [/\b(out\s+of\s+office|out-of-office|vacation|away|automatic\s+reply)\b/i,
+    'Email is an out-of-office or auto-reply.'],
+  // calendar
+  [/\b(calendar\s+invite|meeting\s+invite|rsvp|accepted|declined|tentative|calendly)\b/i,
+    'Email is a calendar or scheduling notification.'],
+  // CI/SaaS system noise
+  [/\b(build\s+(failed|passed|succeeded)|deployment|ci\s+pipeline|monitoring\s+alert|github\s+notification)\b/i,
+    'Email is a system or CI/CD notification.'],
 ];
 
 // ─── tiny helpers ─────────────────────────────────────────────────────────────
@@ -100,7 +122,39 @@ async function parseInput() {
   return { messageId, threadId, from, subject, bodyPlain: bodyPlain ?? '' };
 }
 
-// ─── Step 2: fetch FAQs from Supabase ────────────────────────────────────────
+// ─── Step 2: triage ───────────────────────────────────────────────────────────
+
+function triageEmail(email, fromAddr) {
+  // Automated / no-reply sender address
+  if (
+    AUTOMATED_SENDER_PATTERNS.some((p) => p.test(fromAddr) || p.test(email.from)) ||
+    /^(auto|no[-.]?reply|bounce|daemon|noreply|donotreply)\b/i.test(fromAddr.split('@')[0])
+  ) {
+    return { triage: 'not-an-inquiry', reasoning: 'Email is from an automated or no-reply address.' };
+  }
+
+  // Subject-based non-inquiry patterns
+  for (const [pattern, reason] of NON_INQUIRY_SUBJECT_PATTERNS) {
+    if (pattern.test(email.subject)) {
+      return { triage: 'not-an-inquiry', reasoning: reason };
+    }
+  }
+
+  // Brief acknowledgement or forward with no question
+  const body = (email.bodyPlain ?? '').trim();
+  const subjectAndBody = (email.subject ?? '') + ' ' + body;
+  if (
+    body.length < 30 &&
+    !body.includes('?') &&
+    /\b(receipt|invoice|thanks|thank you|noted|acknowledged|fwd:|fw:)\b/i.test(subjectAndBody)
+  ) {
+    return { triage: 'not-an-inquiry', reasoning: 'Email is a brief acknowledgement or forward with no question.' };
+  }
+
+  return { triage: 'inquiry' };
+}
+
+// ─── Step 3: fetch FAQs from Supabase ────────────────────────────────────────
 
 async function fetchFaqs() {
   const url = `${process.env.SUPABASE_URL}/rest/v1/faqs?select=id,question,answer,category,keywords`;
@@ -369,30 +423,31 @@ async function main() {
     return;
   }
 
-  // Guard: skip automated senders (bounces, OOO, no-reply)
+  // ── Step 2: triage ───────────────────────────────────────────────────────
   const fromAddr = extractEmail(email.from);
-  const isAutomated =
-    AUTOMATED_PATTERNS.some((p) => p.test(fromAddr) || p.test(email.from)) ||
-    /^(auto|no[-.]?reply|bounce|daemon)\b/i.test(fromAddr.split('@')[0]);
+  const triageResult = triageEmail(email, fromAddr);
 
-  if (isAutomated) {
-    await escalateToSlack(slack, {
-      email,
-      confidence: 'low',
-      faq: null,
-      reasoning: 'looks automated, not a real inquiry',
-    }).catch(() => {});
+  if (triageResult.triage === 'not-an-inquiry') {
+    let gmail;
+    try {
+      gmail = makeGmailClient();
+      await addLabels(gmail, email.messageId, [LABEL_HANDLED]);
+    } catch (e) {
+      process.stderr.write(`Warning: could not add label after triage drop — ${e.message}\n`);
+    }
     jsonLine({
       messageId: email.messageId,
-      decision: 'escalate',
-      confidence: 'low',
+      triage: 'not-an-inquiry',
+      decision: 'drop',
+      confidence: null,
       faqId: null,
       faqQuestion: null,
+      reasoning: triageResult.reasoning,
     });
     return;
   }
 
-  // ── Step 2: fetch FAQs ───────────────────────────────────────────────────
+  // ── Step 3: fetch FAQs ───────────────────────────────────────────────────
   let faqs;
   try {
     faqs = await fetchFaqs();
@@ -402,7 +457,7 @@ async function main() {
     process.exit(1);
   }
 
-  // ── Step 3: match FAQ ────────────────────────────────────────────────────
+  // ── Step 4: match FAQ ────────────────────────────────────────────────────
   let matchResult;
   try {
     matchResult = await matchFaq(email, faqs);
@@ -414,7 +469,7 @@ async function main() {
 
   const { faq, confidence, reasoning } = matchResult;
 
-  // ── Gmail client + idempotency guard ────────────────────────────────────
+  // ── Step 5: Gmail client + idempotency guard ─────────────────────────────
   let gmail;
   try {
     gmail = makeGmailClient();
@@ -441,7 +496,7 @@ async function main() {
     process.stderr.write(`Warning: could not check existing labels — ${e.message}\n`);
   }
 
-  // ── Step 4: act ──────────────────────────────────────────────────────────
+  // ── Step 6: act ──────────────────────────────────────────────────────────
   if (confidence === 'high') {
     // Auto-reply
     try {
