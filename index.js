@@ -14,6 +14,8 @@
  *   GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN
  *   GMAIL_USER          (inbox owner address – used to block self-replies)
  *   SLACK_BOT_TOKEN
+ *   N8N_REPLY_URL       (n8n callback webhook for sending replies)
+ *   N8N_REPLY_SECRET    (secret for the X-Callback-Secret header)
  *
  * Optional env vars:
  *   CLAUDE_MODEL               (default: claude-opus-4-7)
@@ -33,17 +35,6 @@ const TECH_INQUIRIES_CHANNEL = '#tech-inquiries-test';
 const ERRORS_CHANNEL = '#errors-test';
 const LABEL_HANDLED = 'tech-inquiry-handled';
 const LABEL_NEEDS_HUMAN = 'needs-human';
-
-const AUTOMATED_PATTERNS = [
-  /no[-.]?reply/i,
-  /noreply/i,
-  /mailer-daemon/i,
-  /postmaster/i,
-  /auto[-.]?reply/i,
-  /bounced?[-.]?mail/i,
-  /delivery[-.]?(status|failure|notification)/i,
-  /out[-.]?of[-.]?office/i,
-];
 
 // ─── tiny helpers ─────────────────────────────────────────────────────────────
 
@@ -100,7 +91,62 @@ async function parseInput() {
   return { messageId, threadId, from, subject, bodyPlain: bodyPlain ?? '' };
 }
 
-// ─── Step 2: fetch FAQs from Supabase ────────────────────────────────────────
+// ─── Step 2: triage ───────────────────────────────────────────────────────────
+
+async function triageEmail(email) {
+  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+
+  const systemPrompt =
+    'You are a customer-support triage assistant. Decide whether an incoming email is a ' +
+    'real customer support inquiry or not.\n\n' +
+    'Classify as "not-an-inquiry" when the email is any of:\n' +
+    '- An automated bounce, delivery failure, or DSN notification\n' +
+    '- An out-of-office or vacation auto-reply\n' +
+    '- From a no-reply/noreply/donotreply/mailer-daemon/notifications address\n' +
+    '- Marketing, newsletter, promotional, or cold sales outreach\n' +
+    '- A calendar invite, meeting RSVP, or scheduling-assistant email (Calendly, etc.)\n' +
+    '- A system notification from a SaaS tool (CI builds, task managers like ClickUp/Jira/Asana, ' +
+    'monitoring alerts, GitHub notifications, Slack digests, etc.)\n' +
+    '- Spam, phishing, or suspicious unsolicited mail\n' +
+    '- Personal correspondence unrelated to the product\n' +
+    '- A "thanks" or acknowledgement reply with no new question\n' +
+    '- A pure forward with no question added by the sender\n\n' +
+    'Classify as "inquiry" when the customer is asking a question, reporting a bug, ' +
+    'requesting help with login/integrations/features, reporting an outage or security concern, ' +
+    'or following up on a previous unanswered question.\n\n' +
+    'When uncertain, lean toward "inquiry" — silently dropping a real customer email is much ' +
+    'worse than a human reviewing a non-inquiry.\n\n' +
+    'Respond with ONLY a valid JSON object — no markdown fences, no commentary:\n' +
+    '{"triage":"inquiry"|"not-an-inquiry","reasoning":"<one sentence>"}';
+
+  const userPrompt =
+    `From: ${email.from}\n` +
+    `Subject: ${email.subject}\n\n` +
+    `Body:\n${email.bodyPlain.slice(0, 2000)}`;
+
+  const message = await client.messages.create({
+    model: CLAUDE_MODEL,
+    max_tokens: 128,
+    system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
+    messages: [{ role: 'user', content: userPrompt }],
+  });
+
+  const raw = message.content[0].text.trim();
+  let result;
+  try {
+    result = JSON.parse(raw);
+  } catch {
+    // Non-parseable response: safer to treat as inquiry than to drop silently
+    return { triage: 'inquiry', reasoning: 'Triage classification unavailable; defaulting to inquiry' };
+  }
+
+  return {
+    triage: result.triage === 'not-an-inquiry' ? 'not-an-inquiry' : 'inquiry',
+    reasoning: result.reasoning ?? '',
+  };
+}
+
+// ─── Step 3: fetch FAQs from Supabase ────────────────────────────────────────
 
 async function fetchFaqs() {
   const url = `${process.env.SUPABASE_URL}/rest/v1/faqs?select=id,question,answer,category,keywords`;
@@ -124,7 +170,7 @@ async function fetchFaqs() {
   return faqs;
 }
 
-// ─── Step 3: match FAQ via Claude ────────────────────────────────────────────
+// ─── Step 4: match FAQ via Claude ────────────────────────────────────────────
 
 async function matchFaq(email, faqs) {
   const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
@@ -233,26 +279,25 @@ async function getMessageLabelIds(gmail, messageId) {
   return data.labelIds ?? [];
 }
 
-async function sendGmailReply(gmail, { threadId, messageId, to, subject, body }) {
-  const replySubject = /^re:/i.test(subject) ? subject : `Re: ${subject}`;
-  const raw = [
-    `To: ${to}`,
-    `Subject: ${replySubject}`,
-    `In-Reply-To: ${messageId}`,
-    `References: ${messageId}`,
-    `Content-Type: text/plain; charset=utf-8`,
-    `MIME-Version: 1.0`,
-    '',
-    body,
-  ].join('\r\n');
+// ─── n8n reply webhook ────────────────────────────────────────────────────────
 
-  await gmail.users.messages.send({
-    userId: 'me',
-    requestBody: {
-      raw: Buffer.from(raw).toString('base64url'),
-      threadId,
+async function sendReplyViaN8n({ messageId, threadId, from, subject, replyBody }) {
+  const url = process.env.N8N_REPLY_URL;
+  if (!url) throw new Error('N8N_REPLY_URL env var is not set');
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'X-Callback-Secret': process.env.N8N_REPLY_SECRET ?? '',
+      'Content-Type': 'application/json',
     },
+    body: JSON.stringify({ messageId, threadId, from, subject, replyBody }),
   });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`n8n reply webhook returned ${res.status}: ${body}`);
+  }
 }
 
 // ─── paraphrase FAQ answer via Claude ────────────────────────────────────────
@@ -369,30 +414,45 @@ async function main() {
     return;
   }
 
-  // Guard: skip automated senders (bounces, OOO, no-reply)
-  const fromAddr = extractEmail(email.from);
-  const isAutomated =
-    AUTOMATED_PATTERNS.some((p) => p.test(fromAddr) || p.test(email.from)) ||
-    /^(auto|no[-.]?reply|bounce|daemon)\b/i.test(fromAddr.split('@')[0]);
+  // ── Step 2: triage ───────────────────────────────────────────────────────
+  let triageResult;
+  try {
+    triageResult = await triageEmail(email);
+  } catch (e) {
+    await postSlackError(slack, `Triage error: ${e.message}`);
+    jsonLine({ error: 'triage_error', message: e.message });
+    process.exit(1);
+  }
 
-  if (isAutomated) {
-    await escalateToSlack(slack, {
-      email,
-      confidence: 'low',
-      faq: null,
-      reasoning: 'looks automated, not a real inquiry',
-    }).catch(() => {});
+  // Gmail client (needed for labeling in both triage outcomes)
+  let gmail;
+  try {
+    gmail = makeGmailClient();
+  } catch (e) {
+    await postSlackError(slack, `Gmail init error: ${e.message}`);
+    process.exit(1);
+  }
+
+  if (triageResult.triage === 'not-an-inquiry') {
+    // Label and drop silently — no Slack message, no reply, no FAQ lookup
+    try {
+      await addLabels(gmail, email.messageId, [LABEL_HANDLED]);
+    } catch (e) {
+      process.stderr.write(`Warning: could not add label — ${e.message}\n`);
+    }
     jsonLine({
       messageId: email.messageId,
-      decision: 'escalate',
-      confidence: 'low',
+      triage: 'not-an-inquiry',
+      decision: 'drop',
+      confidence: null,
       faqId: null,
       faqQuestion: null,
+      reasoning: triageResult.reasoning,
     });
     return;
   }
 
-  // ── Step 2: fetch FAQs ───────────────────────────────────────────────────
+  // ── Step 3: fetch FAQs ───────────────────────────────────────────────────
   let faqs;
   try {
     faqs = await fetchFaqs();
@@ -402,7 +462,7 @@ async function main() {
     process.exit(1);
   }
 
-  // ── Step 3: match FAQ ────────────────────────────────────────────────────
+  // ── Step 4: match FAQ ────────────────────────────────────────────────────
   let matchResult;
   try {
     matchResult = await matchFaq(email, faqs);
@@ -414,15 +474,7 @@ async function main() {
 
   const { faq, confidence, reasoning } = matchResult;
 
-  // ── Gmail client + idempotency guard ────────────────────────────────────
-  let gmail;
-  try {
-    gmail = makeGmailClient();
-  } catch (e) {
-    await postSlackError(slack, `Gmail init error: ${e.message}`);
-    process.exit(1);
-  }
-
+  // ── Idempotency guard ────────────────────────────────────────────────────
   try {
     const currentLabelIds = await getMessageLabelIds(gmail, email.messageId);
     const { data: labelList } = await gmail.users.labels.list({ userId: 'me' });
@@ -441,29 +493,31 @@ async function main() {
     process.stderr.write(`Warning: could not check existing labels — ${e.message}\n`);
   }
 
-  // ── Step 4: act ──────────────────────────────────────────────────────────
+  // ── Step 5: act ──────────────────────────────────────────────────────────
   if (confidence === 'high') {
-    // Auto-reply
+    // Auto-reply via n8n webhook
     try {
       const firstName = extractFirstName(email.from);
-      const body = await paraphraseFaqAnswer(faq, firstName);
+      const replyBody = await paraphraseFaqAnswer(faq, firstName);
 
-      await sendGmailReply(gmail, {
-        threadId: email.threadId,
+      await sendReplyViaN8n({
         messageId: email.messageId,
-        to: fromAddr,
+        threadId: email.threadId,
+        from: email.from,
         subject: email.subject,
-        body,
+        replyBody,
       });
 
       await addLabels(gmail, email.messageId, [LABEL_HANDLED]);
 
       jsonLine({
         messageId: email.messageId,
+        triage: 'inquiry',
         decision: 'reply',
         confidence: 'high',
         faqId: faq.id,
         faqQuestion: faq.question,
+        reasoning,
       });
     } catch (e) {
       await postSlackError(slack, `Auto-reply failed: ${e.message}`);
@@ -478,10 +532,12 @@ async function main() {
 
       jsonLine({
         messageId: email.messageId,
+        triage: 'inquiry',
         decision: 'escalate',
         confidence,
         faqId: faq?.id ?? null,
         faqQuestion: faq?.question ?? null,
+        reasoning,
       });
     } catch (e) {
       await postSlackError(slack, `Escalation failed: ${e.message}`);
