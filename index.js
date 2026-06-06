@@ -2,11 +2,11 @@
 /**
  * tech-inquiry-routine
  *
- * Processes one incoming customer-support email per invocation.
+ * Processes a BATCH of customer-support emails per invocation (fired once/hour).
  *
- * Input  – stdin (or argv[2]): a JSON object whose "text" field is a
- *           JSON-stringified email payload:
- *           { messageId, threadId, from, subject, bodyPlain }
+ * Input  – stdin (or argv[2]): the routine-fire "text" field, a JSON-stringified
+ *           array of email payloads:
+ *           [{ messageId, threadId, from, subject, bodyPlain }, ...]
  *
  * Required env vars:
  *   SUPABASE_URL, SUPABASE_KEY
@@ -16,7 +16,7 @@
  *   SLACK_BOT_TOKEN
  *
  * Optional env vars:
- *   CLAUDE_MODEL               (default: claude-opus-4-7)
+ *   CLAUDE_MODEL                  (default: claude-opus-4-8)
  *   SLACK_TECH_INQUIRIES_CHANNEL  (channel ID; falls back to name search)
  *   SLACK_ERRORS_CHANNEL          (channel ID; falls back to name search)
  */
@@ -28,10 +28,10 @@ import { WebClient as Slack } from '@slack/web-api';
 
 // ─── constants ────────────────────────────────────────────────────────────────
 
-const CLAUDE_MODEL = process.env.CLAUDE_MODEL ?? 'claude-opus-4-7';
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL ?? 'claude-opus-4-8';
 const TECH_INQUIRIES_CHANNEL = '#tech-inquiries-test';
 const ERRORS_CHANNEL = '#errors-test';
-const LABEL_HANDLED = 'tech-inquiry-handled';
+const LABEL_HANDLED = 'Tech-inquiry-handled';
 const LABEL_NEEDS_HUMAN = 'needs-human';
 
 const AUTOMATED_PATTERNS = [
@@ -81,23 +81,22 @@ async function parseInput() {
     throw new Error(`JSON parse failed: ${e.message}`);
   }
 
-  // The fire wraps the email payload in a "text" field
+  // If already an array, use directly; otherwise expect a "text" wrapper
+  if (Array.isArray(outer)) return outer;
+
   const inner = 'text' in outer ? outer.text : raw;
-  let email;
+  let emails;
   try {
-    email = typeof inner === 'string' ? JSON.parse(inner) : inner;
+    emails = typeof inner === 'string' ? JSON.parse(inner) : inner;
   } catch (e) {
     throw new Error(`JSON parse of "text" field failed: ${e.message}`);
   }
 
-  const { messageId, threadId, from, subject, bodyPlain } = email;
-  if (!messageId || !threadId || !from || !subject) {
-    throw new Error(
-      `Missing required fields in email object (got: ${Object.keys(email).join(', ')})`,
-    );
+  if (!Array.isArray(emails)) {
+    throw new Error(`Expected an array of emails, got: ${typeof emails}`);
   }
 
-  return { messageId, threadId, from, subject, bodyPlain: bodyPlain ?? '' };
+  return emails;
 }
 
 // ─── Step 2: fetch FAQs from Supabase ────────────────────────────────────────
@@ -124,12 +123,11 @@ async function fetchFaqs() {
   return faqs;
 }
 
-// ─── Step 3: match FAQ via Claude ────────────────────────────────────────────
+// ─── Step 3b: match FAQ via Claude ───────────────────────────────────────────
 
 async function matchFaq(email, faqs) {
   const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
-  // Build a compact list so it fits in the context window
   const faqList = faqs
     .map(
       (f, i) =>
@@ -159,13 +157,7 @@ async function matchFaq(email, faqs) {
   const message = await client.messages.create({
     model: CLAUDE_MODEL,
     max_tokens: 256,
-    system: [
-      {
-        type: 'text',
-        text: systemPrompt,
-        cache_control: { type: 'ephemeral' },
-      },
-    ],
+    system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
     messages: [{ role: 'user', content: userPrompt }],
   });
 
@@ -178,11 +170,7 @@ async function matchFaq(email, faqs) {
   }
 
   const faq = result.index != null ? (faqs[result.index] ?? null) : null;
-  return {
-    faq,
-    confidence: result.confidence ?? 'low',
-    reasoning: result.reasoning ?? '',
-  };
+  return { faq, confidence: result.confidence ?? 'low', reasoning: result.reasoning ?? '' };
 }
 
 // ─── Gmail helpers ────────────────────────────────────────────────────────────
@@ -198,24 +186,21 @@ function makeGmailClient() {
 
 async function getOrCreateLabel(gmail, name) {
   const { data } = await gmail.users.labels.list({ userId: 'me' });
-  const existing = data.labels?.find((l) => l.name === name);
+  // case-insensitive match so label casing in Gmail doesn't break the lookup
+  const existing = data.labels?.find(
+    (l) => l.name.toLowerCase() === name.toLowerCase(),
+  );
   if (existing) return existing.id;
 
   const { data: created } = await gmail.users.labels.create({
     userId: 'me',
-    requestBody: {
-      name,
-      labelListVisibility: 'labelShow',
-      messageListVisibility: 'show',
-    },
+    requestBody: { name, labelListVisibility: 'labelShow', messageListVisibility: 'show' },
   });
   return created.id;
 }
 
 async function addLabels(gmail, messageId, labelNames) {
-  const labelIds = await Promise.all(
-    labelNames.map((n) => getOrCreateLabel(gmail, n)),
-  );
+  const labelIds = await Promise.all(labelNames.map((n) => getOrCreateLabel(gmail, n)));
   await gmail.users.messages.modify({
     userId: 'me',
     id: messageId,
@@ -233,28 +218,6 @@ async function getMessageLabelIds(gmail, messageId) {
   return data.labelIds ?? [];
 }
 
-async function sendGmailReply(gmail, { threadId, messageId, to, subject, body }) {
-  const replySubject = /^re:/i.test(subject) ? subject : `Re: ${subject}`;
-  const raw = [
-    `To: ${to}`,
-    `Subject: ${replySubject}`,
-    `In-Reply-To: ${messageId}`,
-    `References: ${messageId}`,
-    `Content-Type: text/plain; charset=utf-8`,
-    `MIME-Version: 1.0`,
-    '',
-    body,
-  ].join('\r\n');
-
-  await gmail.users.messages.send({
-    userId: 'me',
-    requestBody: {
-      raw: Buffer.from(raw).toString('base64url'),
-      threadId,
-    },
-  });
-}
-
 // ─── paraphrase FAQ answer via Claude ────────────────────────────────────────
 
 async function paraphraseFaqAnswer(faq, firstName) {
@@ -262,7 +225,7 @@ async function paraphraseFaqAnswer(faq, firstName) {
 
   const salutation = firstName ? `Hi ${firstName},` : 'Hi there,';
   const closingLine =
-    '_If this doesn\'t answer your question, just reply to this email and a human will follow up._';
+    "_If this doesn't answer your question, just reply to this email and a human will follow up._";
 
   const prompt =
     `Rewrite the following FAQ answer as a friendly, conversational customer-support reply. ` +
@@ -306,93 +269,196 @@ async function resolveSlackChannel(slack, nameOrEnvKey, channelName) {
 
 async function postSlackError(slack, msg) {
   try {
-    const id = await resolveSlackChannel(
-      slack,
-      'SLACK_ERRORS_CHANNEL',
-      ERRORS_CHANNEL,
-    );
-    await slack.chat.postMessage({
-      channel: id,
-      text: `🚨 *tech-inquiry-routine error*\n${msg}`,
-    });
+    const id = await resolveSlackChannel(slack, 'SLACK_ERRORS_CHANNEL', ERRORS_CHANNEL);
+    await slack.chat.postMessage({ channel: id, text: `🚨 *tech-inquiry-routine error*\n${msg}` });
   } catch {
     // best-effort — don't throw from the error handler
   }
 }
 
-async function escalateToSlack(slack, { email, confidence, faq, reasoning }) {
+// TEST MODE: post auto-reply preview to Slack instead of sending the email
+async function postReplyPreviewToSlack(slack, { email, replyBody }) {
   const channelId = await resolveSlackChannel(
     slack,
     'SLACK_TECH_INQUIRIES_CHANNEL',
     TECH_INQUIRIES_CHANNEL,
   );
-
-  const bestGuess = faq ? `${faq.question} (id: ${faq.id})` : 'no good match';
   const preview = email.bodyPlain.slice(0, 200);
-
   await slack.chat.postMessage({
     channel: channelId,
     text: [
-      `📧 *New tech inquiry — needs human*`,
+      `📧 Tech inquiry (auto-reply ready)`,
       `*From:* ${email.from}`,
       `*Subject:* ${email.subject}`,
-      `*Confidence:* ${confidence}`,
-      `*Best-guess FAQ:* ${bestGuess}`,
-      `*Reasoning:* ${reasoning}`,
+      `*Body preview:* ${preview}`,
+      `*Reply:*`,
+      replyBody,
+    ].join('\n'),
+  });
+}
+
+async function escalateToSlack(slack, email) {
+  const channelId = await resolveSlackChannel(
+    slack,
+    'SLACK_TECH_INQUIRIES_CHANNEL',
+    TECH_INQUIRIES_CHANNEL,
+  );
+  const preview = email.bodyPlain.slice(0, 200);
+  await slack.chat.postMessage({
+    channel: channelId,
+    text: [
+      `📧 Tech inquiry`,
+      `*From:* ${email.from}`,
+      `*Subject:* ${email.subject}`,
       `*Body preview:* ${preview}`,
     ].join('\n'),
   });
+}
+
+// ─── Process one email (Step 3) ───────────────────────────────────────────────
+
+async function processEmail(email, faqs, gmail, slack, inboxOwner) {
+  const { messageId, from, bodyPlain } = email;
+  const outcome = {
+    messageId,
+    triage: null,
+    decision: null,
+    confidence: null,
+    faqId: null,
+    faqQuestion: null,
+    reasoning: null,
+  };
+
+  const fromAddr = extractEmail(from);
+
+  // ── 3a: safety-net triage ────────────────────────────────────────────────
+
+  // Don't reply to ourselves
+  if (inboxOwner && fromAddr.toLowerCase() === inboxOwner.toLowerCase()) {
+    outcome.triage = 'not-an-inquiry';
+    outcome.decision = 'drop';
+    outcome.reasoning = 'self-email from inbox owner';
+    try { await addLabels(gmail, messageId, [LABEL_HANDLED]); }
+    catch (e) { jsonLine({ messageId, warning: `label failed: ${e.message}` }); }
+    return outcome;
+  }
+
+  // Automated senders (bounces, OOO, no-reply, etc.)
+  const isAutomated =
+    AUTOMATED_PATTERNS.some((p) => p.test(fromAddr) || p.test(from)) ||
+    /^(auto|no[-.]?reply|bounce|daemon)\b/i.test(fromAddr.split('@')[0]);
+
+  if (isAutomated) {
+    outcome.triage = 'not-an-inquiry';
+    outcome.decision = 'drop';
+    outcome.reasoning = 'automated sender detected';
+    try { await addLabels(gmail, messageId, [LABEL_HANDLED]); }
+    catch (e) { jsonLine({ messageId, warning: `label failed: ${e.message}` }); }
+    return outcome;
+  }
+
+  outcome.triage = 'inquiry';
+
+  // ── Idempotency guard ────────────────────────────────────────────────────
+  try {
+    const currentLabelIds = await getMessageLabelIds(gmail, messageId);
+    const { data: labelList } = await gmail.users.labels.list({ userId: 'me' });
+    const handledId = labelList.labels?.find(
+      (l) => l.name.toLowerCase() === LABEL_HANDLED.toLowerCase(),
+    )?.id;
+    const needsHumanId = labelList.labels?.find(
+      (l) => l.name.toLowerCase() === LABEL_NEEDS_HUMAN.toLowerCase(),
+    )?.id;
+
+    if (
+      (handledId && currentLabelIds.includes(handledId)) ||
+      (needsHumanId && currentLabelIds.includes(needsHumanId))
+    ) {
+      outcome.decision = 'drop';
+      outcome.reasoning = 'already processed (label present)';
+      return outcome;
+    }
+  } catch (e) {
+    process.stderr.write(`Warning: could not check existing labels for ${messageId} — ${e.message}\n`);
+  }
+
+  // ── 3b: match FAQ ────────────────────────────────────────────────────────
+  let faq, confidence, reasoning;
+  try {
+    ({ faq, confidence, reasoning } = await matchFaq(email, faqs));
+  } catch (e) {
+    jsonLine({ messageId, warning: `FAQ matching failed, escalating: ${e.message}` });
+    faq = null;
+    confidence = 'low';
+    reasoning = `matching failed: ${e.message}`;
+  }
+
+  outcome.confidence = confidence;
+  outcome.faqId = faq?.id ?? null;
+  outcome.faqQuestion = faq?.question ?? null;
+  outcome.reasoning = reasoning;
+
+  // ── 3c: act ──────────────────────────────────────────────────────────────
+  if (confidence === 'high') {
+    // TEST MODE: compose reply and post preview to Slack
+    const firstName = extractFirstName(from);
+    let replyBody;
+    let paraphraseFailed = false;
+
+    try {
+      replyBody = await paraphraseFaqAnswer(faq, firstName);
+    } catch (e) {
+      jsonLine({ messageId, warning: `paraphrase failed, escalating: ${e.message}` });
+      paraphraseFailed = true;
+      outcome.confidence = 'low';
+      outcome.reasoning = `paraphrase failed: ${e.message}`;
+    }
+
+    if (!paraphraseFailed) {
+      try { await postReplyPreviewToSlack(slack, { email, replyBody }); }
+      catch (e) { jsonLine({ messageId, warning: `Slack preview post failed: ${e.message}` }); }
+
+      try { await addLabels(gmail, messageId, [LABEL_HANDLED]); }
+      catch (e) { jsonLine({ messageId, warning: `label failed: ${e.message}` }); }
+
+      outcome.decision = 'reply';
+      return outcome;
+    }
+  }
+
+  // medium, low, or high that fell back due to paraphrase failure → escalate
+  try { await escalateToSlack(slack, email); }
+  catch (e) { jsonLine({ messageId, warning: `Slack escalation failed: ${e.message}` }); }
+
+  try { await addLabels(gmail, messageId, [LABEL_NEEDS_HUMAN, LABEL_HANDLED]); }
+  catch (e) { jsonLine({ messageId, warning: `label failed: ${e.message}` }); }
+
+  outcome.decision = 'escalate';
+  return outcome;
 }
 
 // ─── main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
   // retries: 0 — Slack errors must not stall the process; we handle them ourselves
-  const slack = new Slack(process.env.SLACK_BOT_TOKEN, {
-    retryConfig: { retries: 0 },
-  });
+  const slack = new Slack(process.env.SLACK_BOT_TOKEN, { retryConfig: { retries: 0 } });
 
   // ── Step 1: parse input ──────────────────────────────────────────────────
-  let email;
+  let emails;
   try {
-    email = await parseInput();
+    emails = await parseInput();
   } catch (e) {
     await postSlackError(slack, `Parse error: ${e.message}`);
     jsonLine({ error: 'parse_error', message: e.message });
     process.exit(1);
   }
 
-  // Guard: don't reply to ourselves
-  const inboxOwner = (process.env.GMAIL_USER ?? '').toLowerCase();
-  if (inboxOwner && extractEmail(email.from).toLowerCase() === inboxOwner) {
-    jsonLine({ messageId: email.messageId, decision: 'skip', reason: 'self_email' });
+  if (emails.length === 0) {
+    jsonLine({ info: 'no inquiries this hour' });
     return;
   }
 
-  // Guard: skip automated senders (bounces, OOO, no-reply)
-  const fromAddr = extractEmail(email.from);
-  const isAutomated =
-    AUTOMATED_PATTERNS.some((p) => p.test(fromAddr) || p.test(email.from)) ||
-    /^(auto|no[-.]?reply|bounce|daemon)\b/i.test(fromAddr.split('@')[0]);
-
-  if (isAutomated) {
-    await escalateToSlack(slack, {
-      email,
-      confidence: 'low',
-      faq: null,
-      reasoning: 'looks automated, not a real inquiry',
-    }).catch(() => {});
-    jsonLine({
-      messageId: email.messageId,
-      decision: 'escalate',
-      confidence: 'low',
-      faqId: null,
-      faqQuestion: null,
-    });
-    return;
-  }
-
-  // ── Step 2: fetch FAQs ───────────────────────────────────────────────────
+  // ── Step 2: fetch FAQs once for the whole batch ──────────────────────────
   let faqs;
   try {
     faqs = await fetchFaqs();
@@ -402,93 +468,44 @@ async function main() {
     process.exit(1);
   }
 
-  // ── Step 3: match FAQ ────────────────────────────────────────────────────
-  let matchResult;
-  try {
-    matchResult = await matchFaq(email, faqs);
-  } catch (e) {
-    await postSlackError(slack, `FAQ matching error: ${e.message}`);
-    jsonLine({ error: 'matching_error', message: e.message });
-    process.exit(1);
-  }
+  const gmail = makeGmailClient();
+  const inboxOwner = (process.env.GMAIL_USER ?? '').toLowerCase();
 
-  const { faq, confidence, reasoning } = matchResult;
+  // ── Step 3: process each email ───────────────────────────────────────────
+  const decisions = [];
 
-  // ── Gmail client + idempotency guard ────────────────────────────────────
-  let gmail;
-  try {
-    gmail = makeGmailClient();
-  } catch (e) {
-    await postSlackError(slack, `Gmail init error: ${e.message}`);
-    process.exit(1);
-  }
+  for (const rawEmail of emails) {
+    const { messageId, threadId, from, subject, bodyPlain } = rawEmail;
 
-  try {
-    const currentLabelIds = await getMessageLabelIds(gmail, email.messageId);
-    const { data: labelList } = await gmail.users.labels.list({ userId: 'me' });
-    const handledId = labelList.labels?.find((l) => l.name === LABEL_HANDLED)?.id;
-    const needsHumanId = labelList.labels?.find((l) => l.name === LABEL_NEEDS_HUMAN)?.id;
-
-    if (
-      (handledId && currentLabelIds.includes(handledId)) ||
-      (needsHumanId && currentLabelIds.includes(needsHumanId))
-    ) {
-      jsonLine({ messageId: email.messageId, decision: 'skip', reason: 'already_labeled' });
-      return;
+    if (!messageId || !threadId || !from || !subject) {
+      jsonLine({ warning: 'skipping malformed email', raw: rawEmail });
+      continue;
     }
-  } catch (e) {
-    // Non-fatal: log warning but continue rather than silently block everything
-    process.stderr.write(`Warning: could not check existing labels — ${e.message}\n`);
-  }
 
-  // ── Step 4: act ──────────────────────────────────────────────────────────
-  if (confidence === 'high') {
-    // Auto-reply
+    const email = { messageId, threadId, from, subject, bodyPlain: bodyPlain ?? '' };
+
+    let outcome;
     try {
-      const firstName = extractFirstName(email.from);
-      const body = await paraphraseFaqAnswer(faq, firstName);
-
-      await sendGmailReply(gmail, {
-        threadId: email.threadId,
-        messageId: email.messageId,
-        to: fromAddr,
-        subject: email.subject,
-        body,
-      });
-
-      await addLabels(gmail, email.messageId, [LABEL_HANDLED]);
-
-      jsonLine({
-        messageId: email.messageId,
-        decision: 'reply',
-        confidence: 'high',
-        faqId: faq.id,
-        faqQuestion: faq.question,
-      });
+      outcome = await processEmail(email, faqs, gmail, slack, inboxOwner);
     } catch (e) {
-      await postSlackError(slack, `Auto-reply failed: ${e.message}`);
-      jsonLine({ error: 'reply_error', message: e.message });
-      process.exit(1);
+      outcome = {
+        messageId,
+        triage: null,
+        decision: 'error',
+        confidence: null,
+        faqId: null,
+        faqQuestion: null,
+        reasoning: e.message,
+      };
+      jsonLine({ messageId, error: 'unexpected_error', message: e.message });
     }
-  } else {
-    // Escalate to Slack
-    try {
-      await escalateToSlack(slack, { email, confidence, faq, reasoning });
-      await addLabels(gmail, email.messageId, [LABEL_NEEDS_HUMAN, LABEL_HANDLED]);
 
-      jsonLine({
-        messageId: email.messageId,
-        decision: 'escalate',
-        confidence,
-        faqId: faq?.id ?? null,
-        faqQuestion: faq?.question ?? null,
-      });
-    } catch (e) {
-      await postSlackError(slack, `Escalation failed: ${e.message}`);
-      jsonLine({ error: 'escalation_error', message: e.message });
-      process.exit(1);
-    }
+    jsonLine(outcome);
+    decisions.push(outcome);
   }
+
+  // ── Step 4: batch summary ────────────────────────────────────────────────
+  jsonLine({ batch_size: emails.length, decisions });
 }
 
 main().catch((e) => {
